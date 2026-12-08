@@ -7,11 +7,12 @@ import pandas as pd
 
 from .transform import Alignment, SliceTransform
 
-CELL_COLORS = ["#ff5050", "#50ff50", "#50b0ff", "#ffff50", "#ff50ff", "#50ffff"]
+CELL_COLORS = ["#000000", "#ff5050", "#50ff50", "#50b0ff", "#ffff50", "#ff50ff", "#50ffff"]
 
 # Names that should keep a fixed colour in the 3D view, so "green" stays green even
 # when another type is hidden.
 CELL_TYPE_COLORS = {
+    "cell": "#000000", "black": "#000000",
     "red": "#e04040", "rfp": "#e04040",
     "green": "#40c040", "gfp": "#40c040",
     "blue": "#4080e0", "nissl": "#4080e0",

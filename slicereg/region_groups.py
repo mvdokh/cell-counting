@@ -11,17 +11,17 @@ from .export import NOT_REGIONS
 
 # Major divisions matched by deepest Allen parent id on a structure's path.
 # Brainstem here means hindbrain (pons + medulla), separate from midbrain.
+# Thalamus and cerebellum are left in Other.
 MAJOR_DIVISIONS = (
     ("Cortex", ("CTX",)),
     ("Cerebral nuclei", ("STR", "PAL")),
-    ("Thalamus", ("TH",)),
     ("Hypothalamus", ("HY",)),
     ("Midbrain", ("MB",)),
     ("Brainstem", ("HB",)),
-    ("Cerebellum", ("CB",)),
 )
 MAJOR_OTHER = "Other"
 MAJOR_ORDER = [label for label, _ in MAJOR_DIVISIONS] + [MAJOR_OTHER]
+TOP_REGIONS_IN_FIGURE = 30
 
 # Parent acronyms whose descendants count as sensory or motor. Overlaps are rare;
 # if both match, sensory wins. Everything else is Other (including IRt/PCRt).
@@ -43,11 +43,9 @@ FUNCTION_COLORS = {"Sensory": "#4c72b0", "Motor": "#dd8452", "Other": "#999999"}
 MAJOR_COLORS = {
     "Cortex": "#e41a1c",
     "Cerebral nuclei": "#ff7f00",
-    "Thalamus": "#984ea3",
     "Hypothalamus": "#f781bf",
     "Midbrain": "#377eb8",
     "Brainstem": "#4daf4a",
-    "Cerebellum": "#a65628",
     "Other": "#999999",
 }
 
@@ -166,67 +164,72 @@ def top_regions_in_division(cells: pd.DataFrame, division: str, limit: int = 12
     subset = cells[cells["major_division"] == division]
     if not len(subset):
         return top_regions(subset)
-    top = top_regions(subset)
-    return top.head(limit)
+    return top_regions(subset).head(limit)
 
 
-def save_division_plots(cells: pd.DataFrame, atlas_name: str, path) -> None:
-    """Write the multi-panel major-division / sensory-motor figure."""
-    from pathlib import Path
+def draw_division_figure(fig, cells: pd.DataFrame, atlas_name: str) -> bool:
+    """Draw divisions and top regions as percent of all counted cells.
 
-    from matplotlib.figure import Figure
-    from matplotlib.ticker import MaxNLocator
+    Left: major-division share. Right: top leaf regions, colored by division.
+    Returns False when there are no cells in named atlas regions.
+    """
+    from matplotlib.patches import Patch
+
+    from .export import top_regions
 
     annotated = annotate_region_groups(cells, atlas_name)
     inside = annotated[~annotated["region_acronym"].isin(NOT_REGIONS)]
+    if not len(inside):
+        ax = fig.subplots()
+        ax.text(0.5, 0.5, "No cells in named regions yet.", ha="center", va="center")
+        ax.set_axis_off()
+        return False
+
+    total = max(len(annotated), 1)
     major = count_by_group(annotated, "major_division", MAJOR_ORDER)
-    function = count_by_group(annotated, "function_class", FUNCTION_ORDER)
-    focus = ("Cortex", "Midbrain", "Brainstem")
+    top = top_regions(inside).head(TOP_REGIONS_IN_FIGURE)
+    # Map each ranked region back to its major division (same acronym → same group).
+    div_by_acr = (inside.drop_duplicates("region_acronym")
+                  .set_index("region_acronym")["major_division"])
+    top = top.copy()
+    top["major_division"] = top["region_acronym"].map(div_by_acr).fillna(MAJOR_OTHER)
+    top["percent_of_cells"] = (100.0 * top["cells"] / total).round(2)
 
-    fig = Figure(figsize=(14.0, 9.0), layout="constrained")
-    gs = fig.add_gridspec(2, 3, height_ratios=[1.0, 1.15])
-    ax_major = fig.add_subplot(gs[0, 0:2])
-    ax_fun = fig.add_subplot(gs[0, 2])
-    ax_focus = [fig.add_subplot(gs[1, i]) for i in range(3)]
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.0, 2.2])
+    ax_div = fig.add_subplot(gs[0, 0])
+    ax_reg = fig.add_subplot(gs[0, 1])
 
-    colors = [MAJOR_COLORS.get(g, "#999999") for g in major["group"]]
-    ax_major.bar(major["group"], major["cells"], color=colors)
-    ax_major.set_ylabel("Cells")
-    ax_major.set_title("Major brain divisions")
-    ax_major.tick_params(axis="x", rotation=30)
-    for label in ax_major.get_xticklabels():
-        label.set_horizontalalignment("right")
-    ax_major.spines[["top", "right"]].set_visible(False)
-    ax_major.yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=2))
+    # High → low so the largest division sits at the top.
+    div = major.iloc[::-1]
+    ax_div.barh(div["group"], div["percent_of_cells"],
+                color=[MAJOR_COLORS.get(g, "#999999") for g in div["group"]])
+    ax_div.set_xlabel("% of cells")
+    ax_div.set_title("By division")
+    ax_div.spines[["top", "right"]].set_visible(False)
+    ax_div.margins(y=0.04)
 
-    ax_fun.bar(function["group"], function["cells"],
-               color=[FUNCTION_COLORS[g] for g in function["group"]])
-    for x, n in enumerate(function["cells"]):
-        ax_fun.annotate(str(int(n)), (x, n), ha="center", va="bottom",
-                        xytext=(0, 2), textcoords="offset points", fontsize=8)
-    ax_fun.set_ylabel("Cells")
-    ax_fun.set_title("Sensory vs motor")
-    ax_fun.spines[["top", "right"]].set_visible(False)
-    ax_fun.yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=2))
+    reg = top.iloc[::-1]
+    colors = [MAJOR_COLORS.get(d, "#999999") for d in reg["major_division"]]
+    ax_reg.barh(reg["region_acronym"].astype(str), reg["percent_of_cells"], color=colors)
+    ax_reg.set_xlabel("% of cells")
+    ax_reg.set_title(f"Top {len(top)} regions")
+    ax_reg.tick_params(axis="y", labelsize=8)
+    ax_reg.spines[["top", "right"]].set_visible(False)
+    ax_reg.margins(y=0.01)
+    present = [d for d in MAJOR_ORDER if d in set(top["major_division"])]
+    ax_reg.legend(handles=[Patch(facecolor=MAJOR_COLORS[d], label=d) for d in present],
+                  loc="lower right", fontsize=8, frameon=False)
+    return True
 
-    for ax, division in zip(ax_focus, focus):
-        top = top_regions_in_division(inside, division)
-        if not len(top):
-            ax.text(0.5, 0.5, f"No cells in {division}", ha="center", va="center",
-                    transform=ax.transAxes)
-            ax.set_axis_off()
-            continue
-        labels = top["region_acronym"].astype(str)
-        ax.bar(labels, top["cells"], color=MAJOR_COLORS.get(division, "0.35"))
-        ax.set_title(f"{division}: top regions")
-        ax.set_ylabel("Cells")
-        ax.tick_params(axis="x", rotation=45, labelsize=8)
-        for label in ax.get_xticklabels():
-            label.set_horizontalalignment("right")
-        ax.spines[["top", "right"]].set_visible(False)
-        ax.yaxis.set_major_locator(MaxNLocator(integer=True, min_n_ticks=2))
-        ax.margins(x=0.01)
 
+def save_division_plots(cells: pd.DataFrame, atlas_name: str, path) -> None:
+    """Write the major-division / top-region percent figure."""
+    from pathlib import Path
+
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(10.0, 6.0), layout="constrained")
+    draw_division_figure(fig, cells, atlas_name)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=300)
     fig.clear()

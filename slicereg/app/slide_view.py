@@ -114,6 +114,7 @@ class SlideView:
                            ("Plot cells by brain division",
                             lambda: self._on_regions_plot("groups")),
                            ("Export all cells (CSV)", self._on_export),
+                           ("Make sections movie", self._on_movie),
                            ("3D view in brainrender", self._on_render)]:
             b = QPushButton(text)
             b.clicked.connect(slot)
@@ -275,6 +276,43 @@ class SlideView:
         RegionsPlot(cells, kind=kind, atlas_name=self.project.data["atlas"],
                     parent=getattr(self.viewer.window, "_qt_window", None),
                     save_dir=self.project.root).exec()
+
+    def _on_movie(self) -> None:
+        """Full-res movie of every section in order (section brightness levels)."""
+        from qtpy.QtWidgets import QApplication, QProgressDialog
+
+        from ..movie import default_movie_path, write_sections_movie
+
+        parent = getattr(self.viewer.window, "_qt_window", None)
+        out = default_movie_path(self.project)
+        dlg = QProgressDialog("Making sections movie...", "Cancel", 0, 1, parent)
+        dlg.setWindowTitle("Sections movie")
+        dlg.setMinimumDuration(0)
+        dlg.setValue(0)
+
+        def progress(i, n, label):
+            dlg.setMaximum(max(n, 1))
+            dlg.setValue(i)
+            dlg.setLabelText(label)
+            QApplication.processEvents()
+            if dlg.wasCanceled():
+                raise KeyboardInterrupt("cancelled")
+
+        try:
+            path = write_sections_movie(self.project, out, fps=2.0,
+                                       levels_key="levels", progress=progress)
+        except KeyboardInterrupt:
+            self.viewer.status = "Sections movie cancelled."
+            return
+        except Exception as e:
+            QMessageBox.warning(None, "Sections movie failed", str(e))
+            return
+        finally:
+            dlg.close()
+        QMessageBox.information(
+            None, "Sections movie",
+            f"Saved full-resolution movie (section order, centered, shared scale):\n{path}")
+        self.viewer.status = f"Saved sections movie: {path}"
 
     def _on_render(self) -> None:
         cells = collect_cells(self.project)

@@ -22,7 +22,7 @@ from .align_widget import AlignWidget
 from .cells_widget import CellsWidget
 from .display_widget import DisplayWidget
 from .brightness_widget import BrightnessWidget
-from .layers import (CELL_COLORS, DISPLAY_DEFAULTS, add_channels, channel_index,
+from .layers import (DISPLAY_DEFAULTS, add_channels, channel_index,
                      contrast_limits, get_levels, outline_colormap)
 
 CELL_PREFIX = "cells: "
@@ -550,7 +550,9 @@ class SliceView:
         self._current_type = types[0]
 
     def _add_cell_layer(self, name: str, yx: np.ndarray):
-        color = CELL_COLORS[len(self.cell_layers) % len(CELL_COLORS)]
+        from ..export import cell_type_color
+
+        color = cell_type_color(name, len(self.cell_layers))
         layer = self.viewer.add_points(
             yx, name=CELL_PREFIX + name, size=self._cell_size,
             face_color=color, border_color="white", border_width=0.1)

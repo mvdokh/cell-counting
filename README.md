@@ -125,8 +125,14 @@ section of slide 7 (e.g. `c5_r3`) comes the first of slide 8 (`c1_r1`).
 - **Plot AP & pitch (all slides)**, **Plot cells by region (all slides)**,
   **Plot cells by hemisphere (all slides)** and
   **Plot cells by brain division (all slides)** use every slide's alignments and cells.
-  The brain-division plot groups cortex, midbrain, brainstem (hindbrain), etc., shows
-  top regions inside cortex / midbrain / brainstem, and a sensory vs motor summary.
+  The brain-division plot shows each division's share of cells, and the top regions
+  colored by division (thalamus and cerebellum roll into other).
+- **Make sections movie (all slides)** writes a full-resolution movie of every section
+  in cutting order (as shown / flipped in the program), tissue-masked, placed so each
+  section's atlas-plane centre is at the canvas centre, at one common scale, using
+  slide-view brightness. GFP is green and Nissl blue (RFP dropped). Saved under
+  `renders/sections_movie.avi` (Motion-JPEG; MPEG-4 cannot encode typical full-res
+  histology sizes) in the experiment folder.
 - **3D view in brainrender (all slides)** draws cells and section images from the
   whole experiment (title = the experiment folder name). Use `--this-slide` on the
   command line to render only the current project.
@@ -287,7 +293,8 @@ project folder:
   the same ranking.
 - `top_regions.png` is a bar plot of the cell count per region, in the same order.
 - `cells_by_brain_division.png` (from **Plot cells by brain division**) shows major
-  divisions, sensory vs motor, and top regions within cortex / midbrain / brainstem.
+  divisions and the top regions (acronyms, colored by division) as percent of all
+  counted cells.
 - `top_regions_by_hemisphere.png` shows the total cells in each hemisphere, and each
   region's left and right counts side by side, in the same order.
 
