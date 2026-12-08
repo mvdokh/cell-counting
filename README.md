@@ -56,6 +56,24 @@ This creates a project folder `slide_project` next to the TIFF and opens the nap
 window. Running the same command again (or passing the project folder itself)
 reopens the project where you left off.
 
+### Merging single-channel TIFFs (e.g. Keyence exports)
+
+If each fluorescence channel was exported as its own TIFF (whether grayscale or
+pseudo-coloured RGB), combine them into a single multi-channel ImageJ composite
+TIFF (separate red, green, and blue planes that open with independent channels
+in both Fiji/ImageJ and `slicereg open`):
+
+```powershell
+# 3 files in R, G, B order (writes 1_merged.tif next to them):
+slicereg merge-channels "E:\Histology\Keyence\axonal_tracing_3\1_red.tif" "E:\Histology\Keyence\axonal_tracing_3\1_green.tif" "E:\Histology\Keyence\axonal_tracing_3\1_nissl.tif"
+
+# Or name the channels explicitly (also works with only 2 channels or custom output):
+slicereg merge-channels -r 1_red.tif -g 1_green.tif -b 1_nissl.tif -o 1_merged.tif
+
+# Or auto-pair every <prefix>_red / _green / _nissl group in a folder:
+slicereg merge-channels "E:\Histology\Keyence\axonal_tracing_3"
+```
+
 ### A folder of section images
 
 If several sections were scanned together in one LSM (a regular grid on the slide),

@@ -5,6 +5,7 @@
     python -m slicereg export C:\\path\\to\\slide_project
     python -m slicereg render C:\\path\\to\\slide_project
     python -m slicereg split-mosaic mosaic.lsm --rows 3 --cols 2 --first-col 2
+    python -m slicereg merge-channels 1_red.tif 1_green.tif 1_nissl.tif
     python -m slicereg deepslice-setup                  # one-off, for DeepSlice alignment
 """
 
@@ -92,6 +93,21 @@ def main(argv=None) -> None:
                               "(default: c{col}r{row}[_mip])")
     p_split.add_argument("--out-dir", help="folder for the crops (default: next to the source)")
 
+    p_merge = sub.add_parser("merge-channels",
+                             help="merge separate red/green/blue TIFFs (e.g. Keyence exports) "
+                                  "into one multi-channel ImageJ composite TIFF")
+    p_merge.add_argument("inputs", nargs="*",
+                         help="either 3 files in R G B order, or a folder of matching "
+                              "<prefix>_red/_green/_nissl files")
+    p_merge.add_argument("-r", "--red", help="red channel image")
+    p_merge.add_argument("-g", "--green", help="green channel image")
+    p_merge.add_argument("-b", "--blue", help="blue (e.g. nissl/DAPI) channel image")
+    p_merge.add_argument("-o", "--out",
+                         help="output TIFF path (default: <prefix>_merged.tif), or output "
+                              "folder when merging a directory")
+    p_merge.add_argument("--compression", choices=["none", "zlib"], default="none",
+                         help="TIFF compression (default: none so slicereg can memory-map it)")
+
     sub.add_parser("deepslice-setup",
                    help="install DeepSlice (and TensorFlow) in its own environment, "
                         "for the 'Predict alignment with DeepSlice' button")
@@ -111,6 +127,32 @@ def main(argv=None) -> None:
                                names=args.names, out_dir=args.out_dir)
         print(f"Wrote {len(written)} files next to {args.path}"
               if args.out_dir is None else f"Wrote {len(written)} files in {args.out_dir}")
+        return
+    if args.cmd == "merge-channels":
+        from pathlib import Path
+
+        from .merge_channels import merge_channels, merge_folder
+
+        comp = None if args.compression == "none" else args.compression
+        if len(args.inputs) == 1 and Path(args.inputs[0]).is_dir():
+            if any((args.red, args.green, args.blue)):
+                parser.error("cannot combine a folder argument with --red/--green/--blue")
+            written = merge_folder(args.inputs[0], out_dir=args.out, compression=comp)
+            for p in written:
+                print(f"Wrote {p}")
+            return
+        if args.inputs:
+            if len(args.inputs) != 3 or any((args.red, args.green, args.blue)):
+                parser.error("pass either 3 files (red green blue), 1 folder, or "
+                             "--red/--green/--blue")
+            red, green, blue = args.inputs
+        else:
+            red, green, blue = args.red, args.green, args.blue
+            if not any((red, green, blue)):
+                parser.error("provide 3 files (red green blue), a folder, or "
+                             "--red/--green/--blue")
+        out = merge_channels(red=red, green=green, blue=blue, out=args.out, compression=comp)
+        print(f"Wrote {out}")
         return
     from .io import Project
 
