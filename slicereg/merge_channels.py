@@ -127,11 +127,17 @@ def _extract_channel(path: Path, expected_rgb_index: int) -> tuple[np.ndarray, d
 
 
 def _default_output_path(paths: list[Path]) -> Path:
-    """``[1_red.tif, 1_green.tif, 1_nissl.tif]`` -> ``1_merged.tif`` next to them."""
+    """``[1_red.tif, 1_green.tif, 1_nissl.tif]`` -> ``1_merged.tif`` next to them,
+    keeping any shared trailing suffix (e.g. ``1_red_10x.tif`` -> ``1_merged_10x.tif``)."""
     stems = [p.stem for p in paths]
-    prefix = os.path.commonprefix(stems).rstrip("_- ")
-    name = f"{prefix}_merged.tif" if prefix else "merged.tif"
-    return paths[0].parent / name
+    raw_prefix = os.path.commonprefix(stems)
+    prefix = raw_prefix.rstrip("_- ")
+    rems = [s[len(raw_prefix):] for s in stems]
+    raw_suffix = os.path.commonprefix([r[::-1] for r in rems])[::-1] if len(rems) > 1 else ""
+    m = re.search(r"[_\-\s]+(.+)$", raw_suffix)
+    suffix = m.group(1).strip("_- ") if m else ""
+    parts = [p for p in (prefix, "merged", suffix) if p]
+    return paths[0].parent / f"{'_'.join(parts)}.tif"
 
 
 def merge_channels(*, red: Path | str | None = None,

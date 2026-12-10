@@ -83,6 +83,20 @@ def test_merge_trims_tiny_stitch_border_mismatch(tmp_path):
     assert data[0].mean() == 80.0 and data[1].mean() == 90.0 and data[2].mean() == 100.0
 
 
+def test_merge_default_name_preserves_common_suffix(tmp_path):
+    r = _write_rgb_tif(tmp_path / "1_red_10x.tif", r=50)
+    g = _write_rgb_tif(tmp_path / "1_green_10x.tif", g=60)
+    b = _write_rgb_tif(tmp_path / "1_nissl_10x.tif", b=70)
+    out = merge_channels(red=r, green=g, blue=b)
+    assert out == tmp_path / "1_merged_10x.tif"
+
+    # Shared channel-name letters without a separator (rfp/gfp) are not treated as a suffix.
+    r2 = _write_rgb_tif(tmp_path / "s1_rfp.tif", r=50)
+    g2 = _write_rgb_tif(tmp_path / "s1_gfp.tif", g=60)
+    out2 = merge_channels(red=r2, green=g2)
+    assert out2 == tmp_path / "s1_merged.tif"
+
+
 def test_merge_rejects_mismatched_shapes_or_overwrite(tmp_path):
     a = _write_rgb_tif(tmp_path / "a_red.tif", r=50, shape=(20, 30))
     b = _write_rgb_tif(tmp_path / "a_green.tif", g=50, shape=(20, 32))
