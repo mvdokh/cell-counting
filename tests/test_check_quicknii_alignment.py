@@ -112,13 +112,21 @@ def test_sample_quicknii_atlas_and_composite():
 
 def test_qa_csv_roundtrip(tmp_path: Path):
     qa_path = tmp_path / "alignment_qa.csv"
+    sl1 = cqa.QuickNIISlice("100_s0001.jpg", tmp_path / "ish" / "3" / "100_s0001.jpg", 1, 64, 48, (0,) * 9)
+    sl2 = cqa.QuickNIISlice("101_s0002.jpg", tmp_path / "ish" / "3" / "101_s0002.jpg", 2, 64, 48, (0,) * 9)
+    sl3 = cqa.QuickNIISlice("200_s0010.jpg", tmp_path / "ihc" / "10" / "200_s0010.jpg", 10, 64, 48, (0,) * 9)
     brains = [
-        cqa.QuickNIIBrain("ish / 3", "ish", "3", tmp_path / "ish" / "3" / "3.json", []),
-        cqa.QuickNIIBrain("ihc / 10", "ihc", "10", tmp_path / "ihc" / "10" / "10.json", []),
+        cqa.QuickNIIBrain("ish / 3", "ish", "3", tmp_path / "ish" / "3" / "3.json", [sl1, sl2]),
+        cqa.QuickNIIBrain("ihc / 10", "ihc", "10", tmp_path / "ihc" / "10" / "10.json", [sl3]),
     ]
-    cqa._save_qa_csv(qa_path, {"ish/3": "good", "ihc/10": "bad"}, brains)
+    qa_map = {
+        cqa.make_slice_qa_key(brains[0], sl1): {"status": "good", "dice": 0.945, "shift": 0.012},
+        cqa.make_slice_qa_key(brains[0], sl2): {"status": "bad", "dice": 0.612, "shift": 0.085},
+        cqa.make_slice_qa_key(brains[1], sl3): {"status": "check"},
+    }
+    cqa._save_qa_csv(qa_path, qa_map, brains)
     loaded = cqa._load_qa_csv(qa_path)
-    assert loaded == {"ish/3": "good", "ihc/10": "bad"}
+    assert loaded == qa_map
 
 
 def test_sample_allen_original_matches_quicknii_and_loads_info(tmp_path: Path):

@@ -380,8 +380,11 @@ def download_image(
     dest: Path,
     timeout: float = 180.0,
     overwrite: bool = False,
+    attempts: int = 3,
 ) -> tuple[int, int]:
     """Download a JPEG image atomically (skipping if already valid) and return ``(width, height)``."""
+    import time
+
     Image.MAX_IMAGE_PIXELS = None
     if not overwrite and dest.exists() and dest.stat().st_size > 0:
         try:
@@ -392,16 +395,30 @@ def download_image(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".tmp")
-    with session.get(url, stream=True, timeout=timeout) as resp:
-        resp.raise_for_status()
-        with open(tmp, "wb") as f:
-            for chunk in resp.iter_content(chunk_size=65536):
-                if chunk:
-                    f.write(chunk)
-    with Image.open(tmp) as im:
-        size = im.size
-    tmp.replace(dest)
-    return size
+    last_err: Exception | None = None
+    for attempt in range(1, max(1, attempts) + 1):
+        try:
+            with session.get(url, stream=True, timeout=timeout) as resp:
+                resp.raise_for_status()
+                with open(tmp, "wb") as f:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            with Image.open(tmp) as im:
+                size = im.size
+            tmp.replace(dest)
+            return size
+        except Exception as exc:
+            last_err = exc
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            if attempt < attempts:
+                time.sleep(1.0 * attempt)
+    assert last_err is not None
+    raise last_err
 
 
 def format_anchoring_str(anchoring: tuple[float, ...]) -> str:
@@ -873,7 +890,11 @@ def select_brains_for_spec(
             print(f"  [skip] {spec.key} ds={ds_id}: {geom_reason}")
             continue
 
-        metrics = score_dataset_alignment(session, details, ann_vol, tmpl_vol, sample_slices=sample_slices)
+        try:
+            metrics = score_dataset_alignment(session, details, ann_vol, tmpl_vol, sample_slices=sample_slices)
+        except Exception as exc:
+            print(f"  [skip] {spec.key} ds={ds_id}: scoring failed ({exc})", flush=True)
+            continue
         passed = (
             metrics["med_dice"] >= min_dice
             and metrics["p10_dice"] >= min_slice_dice

@@ -11,7 +11,7 @@ Features:
   - Quick brain switching across an entire multi-brain root folder (Up/Down, [ / ], dropdown)
   - Live region acronym, full name, and CCF coordinates under the mouse cursor
   - Optional contrast auto-stretch for dim fluorescent / S2P sections
-  - Lightweight QA tagging (1=Good, 2=Check, 3=Bad) saved to ``alignment_qa.csv``
+  - Lightweight per-slice QA tagging (1=Good, 2=Check, 3=Bad, Backspace=Clear) saved to ``alignment_qa.csv``
 
 Usage:
     python scripts/check_quicknii_alignment.py "E:\\allen_quicknii"
@@ -513,6 +513,75 @@ def composite_slice(
     return np.clip(np.rint(out), 0, 255).astype(np.uint8)
 
 
+def _segment_tissue_silhouette(rgb: np.ndarray) -> np.ndarray:
+    """Fast outer brain tissue silhouette for live per-slice Dice/shift QA readout."""
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    border = np.concatenate([gray[0, :], gray[-1, :], gray[:, 0], gray[:, -1]])
+    bg_med = float(np.median(border))
+    if bg_med > 140.0:
+        inv = np.clip(bg_med - gray.astype(np.float32), 0, 255).astype(np.uint8)
+        blur = cv2.GaussianBlur(inv, (0, 0), 2.5)
+        thr, _ = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        fg = (blur > max(float(thr) * 0.65, 10.0)).astype(np.uint8)
+    else:
+        mx = rgb.max(axis=2).astype(np.float32)
+        bg_p90 = float(np.percentile(np.concatenate([mx[0, :], mx[-1, :], mx[:, 0], mx[:, -1]]), 90))
+        sig = np.clip(mx - bg_p90, 0, 255).astype(np.uint8)
+        blur = cv2.GaussianBlur(sig, (0, 0), 2.5)
+        nz = blur[blur > 4]
+        if nz.size < 100:
+            return np.zeros((h, w), dtype=bool)
+        fg = (blur > max(6.0, min(float(np.percentile(nz, 15)), 18.0))).astype(np.uint8)
+
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+    if n <= 1:
+        return np.zeros((h, w), dtype=bool)
+    areas = [(int(stats[i, cv2.CC_STAT_AREA]), i) for i in range(1, n)]
+    max_area = max(a for a, _ in areas)
+    keep = np.zeros((h, w), dtype=np.uint8)
+    for a, i in areas:
+        if a >= 0.05 * max_area:
+            keep[labels == i] = 1
+    _, l2, _, _ = cv2.connectedComponentsWithStats(1 - keep, connectivity=8)
+    ext = set(np.unique(np.concatenate([l2[0, :], l2[-1, :], l2[:, 0], l2[:, -1]])))
+    ext.discard(0)
+    filled = np.ones((h, w), dtype=bool)
+    for lbl in ext:
+        filled[l2 == lbl] = False
+    return filled
+
+
+def compute_slice_alignment_metrics(rgb: np.ndarray, ann: np.ndarray) -> tuple[float, float]:
+    """Compute per-slice ``(dice, shift)`` on a ~320 px downsample (takes <3 ms)."""
+    h, w = rgb.shape[:2]
+    scale = min(1.0, 320.0 / float(max(w, h)))
+    sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    rgb_s = cv2.resize(rgb, (sw, sh), interpolation=cv2.INTER_AREA) if scale < 1.0 else rgb
+    ann_s = cv2.resize((ann > 0).astype(np.uint8), (sw, sh), interpolation=cv2.INTER_NEAREST) if scale < 1.0 else (ann > 0).astype(np.uint8)
+
+    t_mask = _segment_tissue_silhouette(rgb_s)
+    _, l2, _, _ = cv2.connectedComponentsWithStats(1 - ann_s, connectivity=8)
+    ext = set(np.unique(np.concatenate([l2[0, :], l2[-1, :], l2[:, 0], l2[:, -1]])))
+    ext.discard(0)
+    a_mask = np.ones((sh, sw), dtype=bool)
+    for lbl in ext:
+        a_mask[l2 == lbl] = False
+
+    inter = int(np.count_nonzero(t_mask & a_mask))
+    denom = int(np.count_nonzero(t_mask)) + int(np.count_nonzero(a_mask))
+    dice = (2.0 * inter / denom) if denom > 0 else 0.0
+    shift = 1.0
+    if t_mask.any() and a_mask.any():
+        ty, tx = np.nonzero(t_mask)
+        ay, ax = np.nonzero(a_mask)
+        bw = max(float(ax.max() - ax.min()), 1.0)
+        shift = float(np.hypot(tx.mean() - ax.mean(), ty.mean() - ay.mean()) / bw)
+    return dice, shift
+
+
 def load_slice_bundle(
     atlas: Atlas,
     color_lut: dict[int, tuple[int, int, int]],
@@ -533,6 +602,7 @@ def load_slice_bundle(
 
     ann, tmpl, coords_um = sample_quicknii_atlas(atlas, sl.anchoring, rgb.shape[1], rgb.shape[0])
     ann_rgb = colorize_annotation(ann, color_lut)
+    slice_dice, slice_shift = compute_slice_alignment_metrics(rgb, ann)
 
     allen_ann = None
     allen_tmpl = None
@@ -555,6 +625,8 @@ def load_slice_bundle(
         "tmpl": tmpl,
         "ann_rgb": ann_rgb,
         "coords_um": coords_um,
+        "slice_dice": slice_dice,
+        "slice_shift": slice_shift,
         "allen_ann": allen_ann,
         "allen_tmpl": allen_tmpl,
         "allen_ann_rgb": allen_ann_rgb,
@@ -565,41 +637,86 @@ def load_slice_bundle(
     }
 
 
-def _load_qa_csv(qa_path: Path) -> dict[str, str]:
-    """Load saved brain QA statuses ``{"type/dataset_id": "good|check|bad"}``."""
-    out: dict[str, str] = {}
+def make_slice_qa_key(brain: QuickNIIBrain, sl: QuickNIISlice) -> str:
+    """Stable per-slice key ``experiment_type/dataset_id/filename`` for ``alignment_qa.csv``."""
+    return f"{brain.experiment_type}/{brain.dataset_id}/{sl.filename}"
+
+
+def _load_qa_csv(qa_path: Path) -> dict[str, dict[str, Any]]:
+    """Load saved per-slice QA statuses ``{slice_key: {"status": ..., "dice": ..., "shift": ...}}``."""
+    out: dict[str, dict[str, Any]] = {}
     if not qa_path.is_file():
         return out
     try:
         with open(qa_path, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                key = row.get("brain_key")
+                key = row.get("slice_key")
                 status = row.get("status")
                 if key and status:
-                    out[key] = status
+                    entry: dict[str, Any] = {"status": status}
+                    if row.get("dice"):
+                        try:
+                            entry["dice"] = float(row["dice"])
+                        except ValueError:
+                            pass
+                    if row.get("shift"):
+                        try:
+                            entry["shift"] = float(row["shift"])
+                        except ValueError:
+                            pass
+                    out[key] = entry
     except Exception:
         pass
     return out
 
 
-def _save_qa_csv(qa_path: Path, qa_map: dict[str, str], brains: list[QuickNIIBrain]) -> None:
-    """Persist QA statuses to ``alignment_qa.csv``."""
-    by_key = {f"{b.experiment_type}/{b.dataset_id}": b for b in brains}
+def _save_qa_csv(qa_path: Path, qa_map: dict[str, dict[str, Any]], brains: list[QuickNIIBrain]) -> None:
+    """Persist per-slice QA statuses to ``alignment_qa.csv``."""
+    meta_by_key: dict[str, tuple[QuickNIIBrain, QuickNIISlice]] = {}
+    for b in brains:
+        for sl in b.slices:
+            meta_by_key[make_slice_qa_key(b, sl)] = (b, sl)
+
     tmp = qa_path.with_suffix(".csv.tmp")
     with open(tmp, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(
-            f, fieldnames=["brain_key", "experiment_type", "dataset_id", "status", "descriptor"]
+            f,
+            fieldnames=[
+                "slice_key",
+                "experiment_type",
+                "dataset_id",
+                "filename",
+                "nr",
+                "status",
+                "dice",
+                "shift",
+                "descriptor",
+            ],
         )
         writer.writeheader()
         for key in sorted(qa_map):
-            b = by_key.get(key)
+            entry = qa_map[key]
+            pair = meta_by_key.get(key)
+            if pair is not None:
+                b, sl = pair
+                exp_t, ds_id, fname, nr, desc = b.experiment_type, b.dataset_id, sl.filename, sl.nr, str(b.descriptor_path)
+            else:
+                parts = key.split("/")
+                exp_t = parts[0] if len(parts) >= 3 else ""
+                ds_id = parts[1] if len(parts) >= 3 else ""
+                fname = parts[-1] if parts else ""
+                nr, desc = "", ""
             writer.writerow(
                 {
-                    "brain_key": key,
-                    "experiment_type": b.experiment_type if b else "",
-                    "dataset_id": b.dataset_id if b else "",
-                    "status": qa_map[key],
-                    "descriptor": str(b.descriptor_path) if b else "",
+                    "slice_key": key,
+                    "experiment_type": exp_t,
+                    "dataset_id": ds_id,
+                    "filename": fname,
+                    "nr": nr,
+                    "status": entry.get("status", ""),
+                    "dice": f"{entry['dice']:.4f}" if "dice" in entry else "",
+                    "shift": f"{entry['shift']:.4f}" if "shift" in entry else "",
+                    "descriptor": desc,
                 }
             )
     tmp.replace(qa_path)
@@ -795,22 +912,35 @@ def run_gui(
             btn_next_b.clicked.connect(lambda: self._step_brain(1))
             top.addWidget(btn_next_b)
 
-            top.addSpacing(12)
-            top.addWidget(QLabel("QA:"))
+            top.addSpacing(8)
+            top.addWidget(QLabel("Slice QA:"))
             self.btn_qa_good = QPushButton("1 Good")
             self.btn_qa_check = QPushButton("2 Check")
             self.btn_qa_bad = QPushButton("3 Bad")
-            self.btn_qa_good.clicked.connect(lambda: self._set_qa("good"))
-            self.btn_qa_check.clicked.connect(lambda: self._set_qa("check"))
-            self.btn_qa_bad.clicked.connect(lambda: self._set_qa("bad"))
-            for b in (self.btn_qa_good, self.btn_qa_check, self.btn_qa_bad):
-                b.setMaximumWidth(74)
+            self.btn_qa_clear = QPushButton("Clear")
+            self.btn_qa_good.clicked.connect(lambda: self._set_slice_qa("good"))
+            self.btn_qa_check.clicked.connect(lambda: self._set_slice_qa("check"))
+            self.btn_qa_bad.clicked.connect(lambda: self._set_slice_qa("bad"))
+            self.btn_qa_clear.clicked.connect(self._clear_slice_qa)
+            for b in (self.btn_qa_good, self.btn_qa_check, self.btn_qa_bad, self.btn_qa_clear):
+                b.setMaximumWidth(68)
                 top.addWidget(b)
+
+            self.chk_auto_next = QCheckBox("Auto-next")
+            self.chk_auto_next.setChecked(True)
+            self.chk_auto_next.setToolTip("Automatically advance to the next slice after tagging 1/2/3")
+            top.addWidget(self.chk_auto_next)
+
+            btn_rest_good = QPushButton("Rest Good")
+            btn_rest_good.setToolTip("Mark all untagged slices in this brain as Good")
+            btn_rest_good.clicked.connect(self._mark_remaining_good)
+            btn_rest_good.setMaximumWidth(78)
+            top.addWidget(btn_rest_good)
 
             btn_portal = QPushButton("Allen Web")
             btn_portal.setToolTip("Open this dataset on the Allen Brain Map web portal")
             btn_portal.clicked.connect(self._open_allen_portal)
-            btn_portal.setMaximumWidth(84)
+            btn_portal.setMaximumWidth(80)
             top.addWidget(btn_portal)
             vbox.addLayout(top)
 
@@ -904,8 +1034,13 @@ def run_gui(
             self.slice_slider.valueChanged.connect(self._on_slider)
             nav.addWidget(self.slice_slider, stretch=1)
 
+            self.lbl_qa_badge = QLabel("UNTAGGED")
+            self.lbl_qa_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.lbl_qa_badge.setMinimumWidth(84)
+            nav.addWidget(self.lbl_qa_badge)
+
             self.lbl_slice = QLabel("0 / 0")
-            self.lbl_slice.setMinimumWidth(260)
+            self.lbl_slice.setMinimumWidth(340)
             nav.addWidget(self.lbl_slice)
             nav.addWidget(btn_p1)
             nav.addWidget(btn_p5)
@@ -913,7 +1048,7 @@ def run_gui(
 
             self.status = QStatusBar()
             self.setStatusBar(self.status)
-            self.lbl_region = QLabel("Hover over slice for CCF region | Keys: ←/→ or A/D slice, ↑/↓ brain, Space atlas, F fill, T template, B boost, Ctrl+Wheel zoom")
+            self.lbl_region = QLabel("Hover for CCF region | ←/→ or A/D slice, ↑/↓ brain, 1/2/3 tag slice, Backspace clear, N next untagged, Space atlas, M source")
             self.status.addPermanentWidget(self.lbl_region, stretch=1)
 
         def _bind_shortcuts(self) -> None:
@@ -941,9 +1076,11 @@ def run_gui(
                 (Qt.Key.Key_Equal, lambda: self.canvas.zoom_by(1.25)),
                 (Qt.Key.Key_Plus, lambda: self.canvas.zoom_by(1.25)),
                 (Qt.Key.Key_Minus, lambda: self.canvas.zoom_by(0.8)),
-                (Qt.Key.Key_1, lambda: self._set_qa("good")),
-                (Qt.Key.Key_2, lambda: self._set_qa("check")),
-                (Qt.Key.Key_3, lambda: self._set_qa("bad")),
+                (Qt.Key.Key_1, lambda: self._set_slice_qa("good")),
+                (Qt.Key.Key_2, lambda: self._set_slice_qa("check")),
+                (Qt.Key.Key_3, lambda: self._set_slice_qa("bad")),
+                (Qt.Key.Key_Backspace, self._clear_slice_qa),
+                (Qt.Key.Key_N, self._jump_next_untagged),
             ]
             self._shortcuts: list[QShortcut] = []
             for key, fn in bindings:
@@ -977,15 +1114,40 @@ def run_gui(
         def _toggle_template(self) -> None:
             self.sld_tmpl.setValue(0 if self.sld_tmpl.value() > 0 else 45)
 
-        def _brain_key(self, idx: int) -> str:
-            b = self.brains[idx]
-            return f"{b.experiment_type}/{b.dataset_id}"
+        def _current_slice_key(self) -> str:
+            b = self.brains[self.brain_idx]
+            return make_slice_qa_key(b, b.slices[self.slice_idx])
 
         def _format_brain_item(self, idx: int) -> str:
             b = self.brains[idx]
-            tag = self.qa_map.get(self._brain_key(idx), "")
-            badge = {"good": "[GOOD] ", "check": "[CHECK] ", "bad": "[BAD] "}.get(tag, "")
-            return f"{badge}{b.label} ({len(b.slices)} slices)"
+            counts = {"good": 0, "check": 0, "bad": 0}
+            for sl in b.slices:
+                entry = self.qa_map.get(make_slice_qa_key(b, sl))
+                if entry and entry.get("status") in counts:
+                    counts[entry["status"]] += 1
+            tagged = sum(counts.values())
+            if tagged > 0:
+                return f"{b.label}  [{counts['good']}G {counts['check']}? {counts['bad']}B / {len(b.slices)}]"
+            return f"{b.label} ({len(b.slices)} slices)"
+
+        def _update_qa_indicators(self) -> None:
+            if not self.brains:
+                return
+            entry = self.qa_map.get(self._current_slice_key())
+            status = entry.get("status", "") if entry else ""
+            styles = {
+                "good": ("GOOD", "background-color: #1f7a38; color: white; font-weight: bold; padding: 2px 6px; border-radius: 3px;"),
+                "check": ("CHECK", "background-color: #b86e00; color: white; font-weight: bold; padding: 2px 6px; border-radius: 3px;"),
+                "bad": ("BAD", "background-color: #b52424; color: white; font-weight: bold; padding: 2px 6px; border-radius: 3px;"),
+                "": ("UNTAGGED", "background-color: #3a3a3a; color: #cccccc; padding: 2px 6px; border-radius: 3px;"),
+            }
+            txt, css = styles.get(status, styles[""])
+            self.lbl_qa_badge.setText(txt)
+            self.lbl_qa_badge.setStyleSheet(css)
+
+            self.btn_qa_good.setStyleSheet("background-color: #1f7a38; color: white; font-weight: bold;" if status == "good" else "")
+            self.btn_qa_check.setStyleSheet("background-color: #b86e00; color: white; font-weight: bold;" if status == "check" else "")
+            self.btn_qa_bad.setStyleSheet("background-color: #b52424; color: white; font-weight: bold;" if status == "bad" else "")
 
         def _populate_brains(self) -> None:
             self.brain_combo.blockSignals(True)
@@ -1051,15 +1213,64 @@ def run_gui(
         def _on_slider(self, idx: int) -> None:
             self._go_to_slice(idx)
 
-        def _set_qa(self, status: str) -> None:
+        def _set_slice_qa(self, status: str) -> None:
             if not self.brains:
                 return
-            key = self._brain_key(self.brain_idx)
-            self.qa_map[key] = status
+            key = self._current_slice_key()
+            entry: dict[str, Any] = {"status": status}
+            if self._current_bundle is not None:
+                entry["dice"] = round(float(self._current_bundle["slice_dice"]), 4)
+                entry["shift"] = round(float(self._current_bundle["slice_shift"]), 4)
+            self.qa_map[key] = entry
             self.brain_combo.setItemText(self.brain_idx, self._format_brain_item(self.brain_idx))
+            self._update_qa_indicators()
             if self.qa_path:
                 _save_qa_csv(self.qa_path, self.qa_map, self.brains)
-                self.status.showMessage(f"Marked {key} as {status.upper()} (saved to {self.qa_path.name})", 2500)
+                self.status.showMessage(f"Slice {key} -> {status.upper()} (saved to {self.qa_path.name})", 2200)
+            if self.chk_auto_next.isChecked():
+                n = len(self.brains[self.brain_idx].slices)
+                if self.slice_idx + 1 < n:
+                    self._step_slice(1)
+
+        def _clear_slice_qa(self) -> None:
+            if not self.brains:
+                return
+            key = self._current_slice_key()
+            if key in self.qa_map:
+                del self.qa_map[key]
+                self.brain_combo.setItemText(self.brain_idx, self._format_brain_item(self.brain_idx))
+                self._update_qa_indicators()
+                if self.qa_path:
+                    _save_qa_csv(self.qa_path, self.qa_map, self.brains)
+                    self.status.showMessage(f"Cleared QA tag for {key}", 2000)
+
+        def _mark_remaining_good(self) -> None:
+            if not self.brains:
+                return
+            b = self.brains[self.brain_idx]
+            added = 0
+            for sl in b.slices:
+                key = make_slice_qa_key(b, sl)
+                if key not in self.qa_map:
+                    self.qa_map[key] = {"status": "good"}
+                    added += 1
+            self.brain_combo.setItemText(self.brain_idx, self._format_brain_item(self.brain_idx))
+            self._update_qa_indicators()
+            if self.qa_path and added > 0:
+                _save_qa_csv(self.qa_path, self.qa_map, self.brains)
+            self.status.showMessage(f"Marked {added} untagged slice(s) in {b.label} as GOOD", 3000)
+
+        def _jump_next_untagged(self) -> None:
+            if not self.brains:
+                return
+            b = self.brains[self.brain_idx]
+            n = len(b.slices)
+            for off in range(1, n + 1):
+                cand = (self.slice_idx + off) % n
+                if make_slice_qa_key(b, b.slices[cand]) not in self.qa_map:
+                    self.slice_slider.setValue(cand)
+                    return
+            self.status.showMessage(f"All {n} slices in {b.label} are tagged!", 2500)
 
         def _request_load(self, b_idx: int, s_idx: int) -> None:
             key = (b_idx, s_idx)
@@ -1096,6 +1307,7 @@ def run_gui(
 
         def _go_to_slice(self, s_idx: int) -> None:
             self.slice_idx = s_idx
+            self._update_qa_indicators()
             brain = self.brains[self.brain_idx]
             sl = brain.slices[s_idx]
             key = (self.brain_idx, s_idx)
@@ -1181,8 +1393,10 @@ def run_gui(
             if req_mode in ("allen", "compare") and b["allen_ann"] is None:
                 mode_tag = "QuickNII (no *_info.json)"
             self.lbl_slice.setText(
-                f"{self.slice_idx + 1} / {len(brain.slices)}  |  nr={sl.nr}  |  AP≈{ap_bregma:+.2f} mm  |  {mode_tag}  |  {sl.filename}"
+                f"{self.slice_idx + 1}/{len(brain.slices)} | nr={sl.nr} | AP≈{ap_bregma:+.2f}mm | "
+                f"Dice={b['slice_dice']:.2f} | {mode_tag} | {sl.filename}"
             )
+            self._update_qa_indicators()
             self.setWindowTitle(
                 f"QuickNII Alignment Checker — {brain.label} [{mode_tag}] ({self.slice_idx + 1}/{len(brain.slices)})"
             )
